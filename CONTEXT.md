@@ -14,3 +14,7 @@
 - Workspace is the source of truth for membership. Records are **moved** (`moveTabRecord`), never deleted and re-created, when a leaf appears under another live group.
 - Opening a dormant group never merges implicitly. Merge is only via **Open in current pane (merge)** or dropping on a pane's centre zone.
 - Focus: `focusedSectionId` on `TabSpacesData`; `isEffectivelyHidden` combines group hidden, section hidden, and focus.
+- Selection is transient and surface-owned: `TabSpacesView` owns sidebar row ids;
+  the external `tab-multi-select` plugin owns native tab-header selection. Bulk
+  moves must carry the exact `WorkspaceLeaf`, not resolve a selected copy by
+  `tabKey` alone, because one file can be open in multiple panes.

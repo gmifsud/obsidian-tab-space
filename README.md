@@ -62,6 +62,8 @@ Hiding matters here specifically because it doesn't close anything — the pane 
 - Sections always sort below your ungrouped, currently-open groups, so the top of the panel stays focused on what's live right now.
 
 ### Everything else
+- **Multi-select tabs.** In the sidebar, Ctrl/Cmd-click toggles tabs and Shift-click selects a range within one group. Selected rows stay clearly highlighted, with an `N tabs selected` bar and a Clear action. Right-click a selected row and choose **Send N tabs to group** to move the whole selection.
+- **Native tab selection support.** When the optional [Tab Multi Select](https://github.com/Nitero/obsidian-tab-multi-select) plugin is installed, its selected tabs remain visibly outlined even when Working tabs colour coding is active, and the Working tabs context-menu actions apply to every selected tab in that Obsidian tab group. Sending tabs to a pool expands that pool and confirms that the open tabs were filed there.
 - **Drag and drop** to reorder groups, move tabs between groups, or file groups into sections.
 - **Search** across tab and group titles, auto-expanding whatever matches.
 - **Keyboard navigation**: arrow keys to move, Enter to open, F2 to rename, Delete to remove.

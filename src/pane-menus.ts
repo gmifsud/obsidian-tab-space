@@ -1,8 +1,9 @@
 import { Menu, type MenuItem, WorkspaceLeaf, type EventRef } from 'obsidian';
 import type TabSpacesPlugin from './main';
-import type { DockEdge } from './leaf-sync';
+import type { DockEdge, TabMoveReference } from './leaf-sync';
 import type { SpaceNode } from './types';
 import { COMPLETED_PARENT_ID } from './types';
+import { selectedPaneTabMoves } from './pane-tab-selection';
 
 type LeafMenuWorkspace = {
 	on(name: 'leaf-menu', callback: (menu: Menu, leaf: WorkspaceLeaf) => void): EventRef;
@@ -21,7 +22,7 @@ export function installPaneMenus(plugin: TabSpacesPlugin): void {
 		workspace.on('leaf-menu', (menu, leaf) => {
 			const tab = plugin.leafSync.findTabForLeaf(leaf);
 			if (!tab) return;
-			addSendItems(menu, plugin, [tab], { dockGroup: true, dockTab: true });
+			addSendItems(menu, plugin, [{ tab, leaf }], { dockGroup: true, dockTab: true });
 		})
 	);
 	plugin.registerEvent(
@@ -44,12 +45,9 @@ export function installPaneMenus(plugin: TabSpacesPlugin): void {
 			const header = evt.target.closest('.workspace-tab-header.' + SELECTED_HEADER);
 			const shown = this as ShownMenu;
 			if (header && !shown.workingTabsItems) {
-				const records = leavesWithSelectedHeader(plugin)
-					.map((leaf) => plugin.leafSync.findTabForLeaf(leaf))
-					.filter((tab): tab is SpaceNode => Boolean(tab));
-				if (records.length > 0) {
-					shown.workingTabsItems = true;
-					addSendItems(this, plugin, records, { dockGroup: records.length === 1, dockTab: true });
+				const moves = selectedMovesInHeaderPane(plugin, header);
+				if (moves.length > 0) {
+					addSendItems(this, plugin, moves, { dockGroup: moves.length === 1, dockTab: true });
 				}
 			}
 		}
@@ -76,12 +74,32 @@ export function addDockEntries(menu: Menu, dock: (edge: DockEdge) => void): void
 export function addSendItems(
 	menu: Menu,
 	plugin: TabSpacesPlugin,
-	tabs: SpaceNode[],
-	options: { dockGroup: boolean; dockTab: boolean }
+	moves: TabMoveReference[],
+	options: {
+		dockGroup: boolean;
+		dockTab: boolean;
+		onActionComplete?: () => void;
+	}
 ): void {
+	const shown = menu as ShownMenu;
+	if (shown.workingTabsItems) return;
+	shown.workingTabsItems = true;
+	const tabs = moves.map((move) => move.tab);
 	const many = tabs.length > 1;
-	addPoolSubmenu(menu, many ? `Send ${tabs.length} tabs to pool` : 'Send to pool', plugin, tabs);
-	addGroupSubmenu(menu, many ? `Send ${tabs.length} tabs to group` : 'Send to group', plugin, tabs);
+	addPoolSubmenu(
+		menu,
+		many ? `Send ${tabs.length} tabs to pool` : 'Send to pool',
+		plugin,
+		tabs,
+		options.onActionComplete
+	);
+	addGroupSubmenu(
+		menu,
+		many ? `Send ${tabs.length} tabs to group` : 'Send to group',
+		plugin,
+		moves,
+		options.onActionComplete
+	);
 	const returnable = tabs.filter((tab) => {
 		const home = tab.originGroupId ? plugin.store.find(tab.originGroupId) : undefined;
 		return home?.type === 'group';
@@ -92,16 +110,28 @@ export function addSendItems(
 		const title =
 			returnable.length > 1 && !same ? 'Return each to its own group' : `Return to ${home?.title ?? 'origin'}`;
 		menu.addItem((item) =>
-			item.setTitle(title).setIcon('undo').onClick(() => void plugin.leafSync.restoreTabs(returnable))
+			item
+				.setTitle(title)
+				.setIcon('undo')
+				.onClick(async () => {
+					await plugin.leafSync.restoreTabs(returnable);
+					options.onActionComplete?.();
+				})
 		);
 	}
 	if (options.dockTab) {
 		menu.addSeparator();
 		const sub = addSubmenu(menu, many ? 'Dock selected together' : 'Dock this tab', 'panel-left');
-		if (sub) addDockEntries(sub, (edge) => void plugin.leafSync.dockTabs(tabs, edge));
+		if (sub) {
+			addDockEntries(sub, (edge) => {
+				void plugin.leafSync
+					.dockTabMoves(moves, edge)
+					.then(() => options.onActionComplete?.());
+			});
+		}
 	}
 	if (options.dockGroup && tabs.length === 1) {
-		const leaf = plugin.leafSync.leafForTab(tabs[0]);
+		const leaf = moves[0].leaf ?? plugin.leafSync.leafForTab(tabs[0]);
 		const group = leaf ? plugin.leafSync.groupForLeaf(leaf) : undefined;
 		if (group) {
 			const sub = addSubmenu(menu, 'Dock group', 'layers');
@@ -110,19 +140,35 @@ export function addSendItems(
 	}
 }
 
-function addPoolSubmenu(menu: Menu, title: string, plugin: TabSpacesPlugin, tabs: SpaceNode[]): void {
+function addPoolSubmenu(
+	menu: Menu,
+	title: string,
+	plugin: TabSpacesPlugin,
+	tabs: SpaceNode[],
+	onActionComplete?: () => void
+): void {
 	const sections = plugin.store.items.filter((node) => node.type === 'section');
 	if (sections.length === 0) return;
 	const sub = addSubmenu(menu, title, 'inbox');
 	if (!sub) return;
 	for (const section of sections) {
 		sub.addItem((item) =>
-			item.setTitle(section.title).onClick(() => void plugin.leafSync.sendToPool(tabs, section.id))
+			item.setTitle(section.title).onClick(async () => {
+				await plugin.leafSync.sendToPool(tabs, section.id);
+				onActionComplete?.();
+			})
 		);
 	}
 }
 
-function addGroupSubmenu(menu: Menu, title: string, plugin: TabSpacesPlugin, tabs: SpaceNode[]): void {
+function addGroupSubmenu(
+	menu: Menu,
+	title: string,
+	plugin: TabSpacesPlugin,
+	moves: TabMoveReference[],
+	onActionComplete?: () => void
+): void {
+	const tabs = moves.map((move) => move.tab);
 	const groups = plugin.store.items.filter(
 		(node) => node.type === 'group' && node.parentId !== COMPLETED_PARENT_ID
 	);
@@ -135,7 +181,10 @@ function addGroupSubmenu(menu: Menu, title: string, plugin: TabSpacesPlugin, tab
 			item
 				.setTitle(group.title)
 				.setDisabled(already)
-				.onClick(() => void plugin.leafSync.sendToGroup(tabs, group.id))
+				.onClick(async () => {
+					await plugin.leafSync.sendTabMovesToGroup(moves, group.id);
+					onActionComplete?.();
+				})
 		);
 	}
 }
@@ -150,11 +199,19 @@ function addSubmenu(menu: Menu, title: string, icon: 'inbox' | 'folder' | 'panel
 	return created;
 }
 
-function leavesWithSelectedHeader(plugin: TabSpacesPlugin): WorkspaceLeaf[] {
-	const leaves: WorkspaceLeaf[] = [];
+function selectedMovesInHeaderPane(plugin: TabSpacesPlugin, selectedHeader: Element): TabMoveReference[] {
+	const pane = selectedHeader.closest('.workspace-tabs');
+	if (!pane) return [];
+	const leafByHeader = new Map<Element, WorkspaceLeaf>();
 	plugin.app.workspace.iterateAllLeaves((leaf) => {
 		const header = (leaf as WorkspaceLeaf & { tabHeaderEl?: HTMLElement }).tabHeaderEl;
-		if (header?.classList.contains(SELECTED_HEADER)) leaves.push(leaf);
+		if (header) leafByHeader.set(header, leaf);
 	});
-	return leaves;
+	return selectedPaneTabMoves(
+		Array.from(
+			pane.querySelectorAll<HTMLElement>(`.workspace-tab-header.${SELECTED_HEADER}`)
+		),
+		leafByHeader,
+		(leaf) => plugin.leafSync.findTabForLeaf(leaf)
+	);
 }

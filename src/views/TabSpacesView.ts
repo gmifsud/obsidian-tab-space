@@ -7,6 +7,16 @@ import { ConfirmCompleteModal } from '../modals/ConfirmCompleteModal';
 import { GroupDescriptionModal } from '../modals/GroupDescriptionModal';
 import { TabPreviewModal } from '../modals/TabPreviewModal';
 import { addSendItems } from '../pane-menus';
+import {
+	anchorTabSelection,
+	emptyTabSelection,
+	orderedSelectedTabIds,
+	pruneTabSelection,
+	rangeTabSelection,
+	toggleTabSelection,
+	type TabSelectionEntry,
+	type TabSelectionState,
+} from '../tab-selection';
 
 /** A real swatch beside each colour name in the menu -- Obsidian's MenuItem
  * takes a DocumentFragment for its title, which is the only way to get colour
@@ -32,6 +42,13 @@ function isTextField(target: EventTarget | null): boolean {
 	return type !== 'checkbox' && type !== 'radio' && type !== 'button' && type !== 'submit' && type !== 'file' && type !== 'hidden' && type !== 'range';
 }
 
+function isTabRowControl(target: EventTarget | null): boolean {
+	return (
+		target instanceof Element &&
+		Boolean(target.closest('.working-tabs-done-checkbox, .working-tabs-row-actions'))
+	);
+}
+
 const PLACEMENT_MENU: Array<{ label: string; behavior: OpenBehavior }> = [
 	{ label: 'Split right', behavior: { mode: 'split', direction: 'vertical' } },
 	{ label: 'Split down', behavior: { mode: 'split', direction: 'horizontal' } },
@@ -50,8 +67,9 @@ export class TabSpacesView extends ItemView {
 	private unsubscribe: (() => void) | null = null;
 	private visibleOrder: string[] = [];
 	private focusedId: string | null = null;
-	/** Ctrl-click selection. A later Send applies to every id in here. */
-	private selectedTabIds = new Set<string>();
+	private selection: TabSelectionState = emptyTabSelection();
+	private selectionBarEl!: HTMLElement;
+	private selectionCountEl!: HTMLElement;
 	/** While set, store-driven re-renders are deferred so the inline rename input isn't destroyed mid-edit. */
 	private renamingId: string | null = null;
 	private completedCollapsed = true;
@@ -89,6 +107,7 @@ export class TabSpacesView extends ItemView {
 		});
 		this.searchInputEl.addEventListener('input', () => {
 			this.searchQuery = this.searchInputEl.value;
+			this.clearSelection();
 			this.render();
 		});
 		this.searchInputEl.addEventListener('keydown', (evt) => {
@@ -96,6 +115,20 @@ export class TabSpacesView extends ItemView {
 			evt.stopPropagation();
 			evt.preventDefault();
 			this.clearSearch();
+		});
+
+		this.selectionBarEl = container.createDiv({ cls: 'working-tabs-selection-bar is-hidden' });
+		this.selectionCountEl = this.selectionBarEl.createSpan({
+			cls: 'working-tabs-selection-count',
+			attr: { 'aria-live': 'polite' },
+		});
+		const clearSelectionButton = this.selectionBarEl.createEl('button', {
+			cls: 'working-tabs-selection-clear',
+			text: 'Clear',
+		});
+		clearSelectionButton.addEventListener('click', () => this.clearSelection());
+		this.registerDomEvent(window, 'keydown', (evt) => {
+			if (evt.key === 'Escape' && this.selection.ids.size > 0) this.clearSelection();
 		});
 
 		// Not focusable. A tabindex here becomes the keyboard target, and Backspace
@@ -129,6 +162,7 @@ export class TabSpacesView extends ItemView {
 	}
 
 	private clearSearch(): void {
+		this.clearSelection();
 		if (!this.searchQuery) return;
 		this.searchInputEl.value = '';
 		this.searchQuery = '';
@@ -208,6 +242,8 @@ export class TabSpacesView extends ItemView {
 			(v) => (this.completedCollapsed = v),
 			query
 		);
+		this.selection = pruneTabSelection(this.selection, this.visibleTabEntries());
+		this.syncSelectionUi();
 		if (this.focusedId) this.showWhetherOnScreen(this.focusedId);
 		scroller.scrollTop = scrollTop;
 	}
@@ -267,20 +303,26 @@ export class TabSpacesView extends ItemView {
 		if (node.id === this.focusedId) row.addClass('is-focused');
 		row.addEventListener('mousedown', (evt) => {
 			if (evt.button !== 0 || isTextField(evt.target)) return;
-			if ((evt.ctrlKey || evt.metaKey) && node.type === 'tab') {
-				if (this.selectedTabIds.has(node.id)) {
-					this.selectedTabIds.delete(node.id);
-					row.removeClass('is-picked');
+			if (node.type === 'tab' && isTabRowControl(evt.target)) return;
+			if (node.type === 'tab' && (evt.ctrlKey || evt.metaKey || evt.shiftKey)) {
+				evt.preventDefault();
+				if (evt.shiftKey) {
+					this.selection = rangeTabSelection(
+						this.selection,
+						this.visibleTabEntries(),
+						node.parentId,
+						node.id
+					);
 				} else {
-					this.selectedTabIds.add(node.id);
-					row.addClass('is-picked');
+					this.selection = toggleTabSelection(this.selection, node.parentId, node.id);
 				}
+				this.syncSelectionUi();
 				return;
 			}
-			if (this.selectedTabIds.size > 0) {
-				this.selectedTabIds.clear();
-				this.treeEl.querySelectorAll<HTMLElement>('.is-picked').forEach((picked) => picked.removeClass('is-picked'));
-			}
+			if (node.type === 'tab') {
+				this.selection = anchorTabSelection(node.parentId, node.id);
+				this.syncSelectionUi();
+			} else this.clearSelection();
 			this.highlightRow(node.id);
 		});
 		return row;
@@ -359,7 +401,7 @@ export class TabSpacesView extends ItemView {
 			evt.preventDefault();
 			evt.stopPropagation();
 			const tabsToSend =
-				this.selectedTabIds.has(dragged.id) && this.selectedTabIds.size > 1
+				this.selection.ids.has(dragged.id) && this.selection.ids.size > 1
 					? this.selectedTabs()
 					: [dragged];
 			void this.plugin.leafSync.sendToPool(tabsToSend, section.id);
@@ -370,9 +412,38 @@ export class TabSpacesView extends ItemView {
 		return this.plugin.leafSync.isLive(node.id);
 	}
 
+	private visibleTabEntries(): TabSelectionEntry[] {
+		const entries: TabSelectionEntry[] = [];
+		for (const id of this.visibleOrder) {
+			const node = this.store.find(id);
+			if (node?.type === 'tab') entries.push({ id: node.id, parentId: node.parentId });
+		}
+		return entries;
+	}
+
+	private clearSelection(): void {
+		this.selection = emptyTabSelection();
+		this.syncSelectionUi();
+	}
+
+	private syncSelectionUi(): void {
+		const count = this.selection.ids.size;
+		this.selectionBarEl?.toggleClass('is-hidden', count === 0);
+		if (this.selectionCountEl) {
+			this.selectionCountEl.setText(`${count} ${count === 1 ? 'tab' : 'tabs'} selected`);
+		}
+		this.treeEl
+			?.querySelectorAll<HTMLElement>('.working-tabs-tab-row[data-node-id]')
+			.forEach((row) => {
+				const selected = this.selection.ids.has(row.dataset.nodeId ?? '');
+				row.toggleClass('is-picked', selected);
+				row.setAttribute('aria-selected', selected ? 'true' : 'false');
+			});
+	}
+
 	private selectedTabs(): SpaceNode[] {
 		const tabs: SpaceNode[] = [];
-		for (const id of this.selectedTabIds) {
+		for (const id of orderedSelectedTabIds(this.selection, this.visibleTabEntries())) {
 			const node = this.store.find(id);
 			if (node?.type === 'tab') tabs.push(node);
 		}
@@ -465,12 +536,7 @@ export class TabSpacesView extends ItemView {
 	}
 
 	private renderTab(parentEl: HTMLElement, node: SpaceNode, depth: number): void {
-		const row = this.renderRowShell(
-			parentEl,
-			node,
-			depth,
-			`working-tabs-tab-row${this.selectedTabIds.has(node.id) ? ' is-picked' : ''}`
-		);
+		const row = this.renderRowShell(parentEl, node, depth, 'working-tabs-tab-row');
 
 		const checkbox = row.createEl('input', {
 			cls: 'working-tabs-done-checkbox',
@@ -496,7 +562,7 @@ export class TabSpacesView extends ItemView {
 
 		let pendingReveal: number | null = null;
 		row.addEventListener('click', (evt) => {
-			if (evt.ctrlKey || evt.metaKey) return;
+			if (evt.ctrlKey || evt.metaKey || evt.shiftKey) return;
 			if (evt.target instanceof Element && evt.target.closest('.working-tabs-done-checkbox, .working-tabs-row-actions')) return;
 			if (evt.detail > 1) {
 				if (pendingReveal !== null) window.clearTimeout(pendingReveal);
@@ -510,6 +576,7 @@ export class TabSpacesView extends ItemView {
 			}, 200);
 		});
 		row.addEventListener('dblclick', (evt) => {
+			if (evt.ctrlKey || evt.metaKey || evt.shiftKey) return;
 			if (evt.target instanceof Element && evt.target.closest('.working-tabs-done-checkbox, .working-tabs-row-actions')) return;
 			evt.preventDefault();
 			evt.stopPropagation();
@@ -521,9 +588,10 @@ export class TabSpacesView extends ItemView {
 		});
 		row.addEventListener('contextmenu', (evt) => {
 			evt.preventDefault();
-			const tabs =
-				this.selectedTabIds.has(node.id) && this.selectedTabIds.size > 1 ? this.selectedTabs() : [node];
-			this.showTabMenu(tabs, evt);
+			const selected = this.selection.ids.has(node.id);
+			if (!selected && this.selection.ids.size > 0) this.clearSelection();
+			const tabs = selected && this.selection.ids.size > 1 ? this.selectedTabs() : [node];
+			this.showTabMenu(tabs, evt, selected ? () => this.clearSelection() : undefined);
 		});
 	}
 
@@ -1010,7 +1078,11 @@ export class TabSpacesView extends ItemView {
 		menu.showAtMouseEvent(evt);
 	}
 
-	private showTabMenu(tabs: SpaceNode[], evt: MouseEvent): void {
+	private showTabMenu(
+		tabs: SpaceNode[],
+		evt: MouseEvent,
+		onActionComplete?: () => void
+	): void {
 		const menu = new Menu();
 		if (tabs.length === 1) {
 			const node = tabs[0];
@@ -1028,7 +1100,12 @@ export class TabSpacesView extends ItemView {
 			);
 			menu.addSeparator();
 		}
-		addSendItems(menu, this.plugin, tabs, { dockGroup: true, dockTab: true });
+		addSendItems(
+			menu,
+			this.plugin,
+			tabs.map((tab) => ({ tab, leaf: this.plugin.leafSync.leafForTab(tab) })),
+			{ dockGroup: true, dockTab: true, onActionComplete }
+		);
 		if (tabs.length === 1) {
 			menu.addSeparator();
 			menu.addItem((item) =>
@@ -1108,6 +1185,15 @@ export class TabSpacesView extends ItemView {
 	private computeDropPosition(row: HTMLElement, target: SpaceNode, dragged: SpaceNode, evt: DragEvent): DropPosition | null {
 		if (dragged.type === 'tab' && (target.type === 'group' || target.type === 'section')) {
 			return this.canDropAt(dragged, target.id) ? 'into' : null;
+		}
+		if (
+			dragged.type === 'group' &&
+			target.type === 'group' &&
+			this.canMergeInto(dragged, target) &&
+			!this.plugin.leafSync.isRendered(dragged.id) &&
+			this.plugin.leafSync.isRendered(target.id)
+		) {
+			return 'into';
 		}
 		const rect = row.getBoundingClientRect();
 		const fraction = (evt.clientY - rect.top) / rect.height;

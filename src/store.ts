@@ -524,11 +524,12 @@ export class TabSpacesStore {
 		this.notify();
 	}
 
-	/** Files a tab under a section pool. The first park remembers the group it left. */
-	async parkInPool(tabId: string, sectionId: string): Promise<void> {
+	/** Files a tab under a section pool. Returns false for an invalid or already-pooled target. */
+	async parkInPool(tabId: string, sectionId: string): Promise<boolean> {
 		const tab = this.find(tabId);
 		const section = this.find(sectionId);
-		if (!tab || tab.type !== 'tab' || !section || section.type !== 'section') return;
+		if (!tab || tab.type !== 'tab' || !section || section.type !== 'section') return false;
+		if (tab.parentId === sectionId) return false;
 		if (!tab.originGroupId) {
 			const parent = tab.parentId ? this.find(tab.parentId) : undefined;
 			if (parent?.type === 'group') {
@@ -538,6 +539,7 @@ export class TabSpacesStore {
 		}
 		const index = this.children(sectionId).filter((child) => child.id !== tab.id).length;
 		await this.moveInto(tab.id, sectionId, index);
+		return true;
 	}
 
 	/** Puts a pooled tab back in the group it left. The group has to still exist. */
@@ -562,6 +564,16 @@ export class TabSpacesStore {
 		tab.originOrder = undefined;
 		await this.save();
 		this.notify();
+	}
+
+	/** Keep a stored tab attached to the leaf that was just opened for it. */
+	async bindOpenLeaf(tabId: string, key: string, filePath?: string): Promise<void> {
+		const tab = this.find(tabId);
+		if (!tab || tab.type !== 'tab') return;
+		if (tab.tabKey === key && tab.filePath === filePath) return;
+		tab.tabKey = key;
+		if (filePath) tab.filePath = filePath;
+		await this.save();
 	}
 
 	/** Reparents a tab into another group, preserving id and all tab fields. */

@@ -30,6 +30,11 @@ let paneIdSeq = 0;
 export type DockEdge = 'left' | 'right' | 'top' | 'bottom';
 type SplitDirectionName = 'vertical' | 'horizontal';
 
+export interface TabMoveReference {
+	tab: SpaceNode;
+	leaf?: WorkspaceLeaf;
+}
+
 /** The bits of a workspace split or tab group this plugin moves. */
 interface SplitNode {
 	parent: SplitNode | null;
@@ -204,6 +209,8 @@ export class LeafSync {
 	}
 
 	private reconcileRunning = false;
+	/** While a dock or merge is moving several leaves, layout-change must not invent a new group for the half-moved pane. */
+	private layoutHold = 0;
 	private reconcileQueuedMode: SyncMode | null = null;
 	private lastViewStateSync = 0;
 	/** Groups currently mid-open (see openGroup) -- reconcile skips syncing
@@ -282,6 +289,10 @@ export class LeafSync {
 	 * one more full pass after the current one finishes.
 	 */
 	private async reconcile(mode: SyncMode = 'full'): Promise<void> {
+		if (this.layoutHold > 0) {
+			this.reconcileQueuedMode = this.reconcileQueuedMode === 'full' || mode === 'full' ? 'full' : 'poll';
+			return;
+		}
 		if (this.reconcileRunning) {
 			// Never let a cheap poll downgrade a queued full pass -- a real
 			// layout change still has to be reconciled in full once the current
@@ -302,6 +313,21 @@ export class LeafSync {
 			if (queued) {
 				this.reconcileQueuedMode = null;
 				void this.reconcile(queued);
+			}
+		}
+	}
+
+	/** Run a multi-leaf move without letting layout-change split the group in half. */
+	private async holdLayout(work: () => Promise<void>): Promise<void> {
+		this.layoutHold += 1;
+		try {
+			await work();
+		} finally {
+			this.layoutHold -= 1;
+			if (this.layoutHold === 0 && this.reconcileQueuedMode && !this.reconcileRunning) {
+				const mode = this.reconcileQueuedMode;
+				this.reconcileQueuedMode = null;
+				await this.reconcile(mode);
 			}
 		}
 	}
@@ -619,6 +645,7 @@ export class LeafSync {
 		for (const tab of closed) {
 			const leaf = this.workspace.createLeafInParent(placeholder.parent, 9999);
 			await this.openTabInLeaf(leaf, tab);
+			await this.rememberLeaf(tab, leaf);
 		}
 		if (leaves.length > 0 || closed.length > 0) placeholder.detach();
 		if (!beside) this.hoistToEdge(tabs, edge);
@@ -722,50 +749,82 @@ export class LeafSync {
 		return id;
 	}
 
+	private uniqueMoves(moves: TabMoveReference[]): TabMoveReference[] {
+		const seen = new Set<string>();
+		const unique: TabMoveReference[] = [];
+		for (const move of moves) {
+			if (move.tab.type !== 'tab' || seen.has(move.tab.id)) continue;
+			seen.add(move.tab.id);
+			unique.push(move);
+		}
+		return unique;
+	}
+
 	async dockTab(tab: SpaceNode, edge: DockEdge): Promise<void> {
 		await this.dockTabs([tab], edge);
 	}
 
 	/** Peels these tabs into one new pane on an edge. The rest of their group stays. */
 	async dockTabs(tabs: SpaceNode[], edge: DockEdge): Promise<void> {
-		const moving = tabs.filter((tab) => tab.type === 'tab');
+		await this.dockTabMoves(
+			tabs.map((tab) => ({ tab, leaf: this.leafForTab(tab) })),
+			edge
+		);
+	}
+
+	async dockTabMoves(moves: TabMoveReference[], edge: DockEdge): Promise<void> {
+		const moving = this.uniqueMoves(moves);
 		if (moving.length === 0) return;
 		const leaves: WorkspaceLeaf[] = [];
 		const closed: SpaceNode[] = [];
-		for (const tab of moving) {
-			const open = tab.tabKey ? this.findOpenLeaf(tab.tabKey) : undefined;
+		for (const move of moving) {
+			const open = move.leaf ?? this.leafForTab(move.tab);
 			if (open) leaves.push(open);
-			else closed.push(tab);
+			else closed.push(move.tab);
 		}
 		const pane = await this.dockLeaves(leaves, edge, closed);
 		if (!pane) return;
 		const paneId = this.paneIdOf(pane);
-		const title = moving.length === 1 ? moving[0].title || this.store.nextDefaultTitle('group') : this.store.nextDefaultTitle('group');
+		const title =
+			moving.length === 1
+				? moving[0].tab.title || this.store.nextDefaultTitle('group')
+				: this.store.nextDefaultTitle('group');
 		const group = await this.store.addGroup(title, null);
 		if (paneId) await this.store.setHomePane(group.id, paneId);
-		for (const tab of moving) {
-			await this.store.clearOrigin(tab.id);
-			await this.store.moveTabRecord(tab.id, group.id);
-		}
+		await this.store.batch(async () => {
+			for (const move of moving) {
+				await this.store.clearOrigin(move.tab.id);
+				await this.store.moveTabRecord(move.tab.id, group.id);
+			}
+		});
 	}
 
 	async dockGroup(id: string, edge: DockEdge): Promise<void> {
 		const group = this.store.find(id);
 		if (!group || group.type !== 'group') return;
-		const records = this.store.children(id).filter((tab) => (tab.viewState || tab.filePath) && !tab.done);
-		const homeId = group.homePaneId;
-		const leaves: WorkspaceLeaf[] = [];
-		const closed: SpaceNode[] = [];
-		for (const tab of records) {
-			const leaf = tab.tabKey ? this.findOpenLeaf(tab.tabKey) : undefined;
-			if (leaf && homeId && getPaneId(leaf) === homeId) leaves.push(leaf);
-			else closed.push(tab);
-		}
-		if (leaves.length === 0 && closed.length === 0) return;
-		const tabs = await this.dockLeaves(leaves, edge, closed);
-		if (!tabs) return;
-		const paneId = this.paneIdOf(tabs);
-		if (paneId) await this.store.setHomePane(id, paneId);
+		const records = this.store.children(id).filter((tab) => tab.type === 'tab' && !tab.done);
+		if (records.length === 0) return;
+		await this.holdLayout(async () => {
+			const homeLeaves = this.leavesInPane(group.homePaneId);
+			const used = new Set<WorkspaceLeaf>();
+			const leaves: WorkspaceLeaf[] = [];
+			const closed: SpaceNode[] = [];
+			for (const tab of records) {
+				const leaf = tab.tabKey
+					? homeLeaves.find((item) => !used.has(item) && this.getTabIdentity(item).key === tab.tabKey)
+					: undefined;
+				if (leaf) {
+					used.add(leaf);
+					leaves.push(leaf);
+				} else {
+					closed.push(tab);
+				}
+			}
+			const tabs = await this.dockLeaves(leaves, edge, closed);
+			if (!tabs) return;
+			const paneId = this.paneIdOf(tabs);
+			if (paneId) await this.store.setHomePane(id, paneId);
+		});
 	}
 
 	/** Open this group in its own pane next to the leaf under the cursor. Does not merge into that leaf's group. */
@@ -782,7 +841,7 @@ export class LeafSync {
 		const before = zone === 'left' || zone === 'top';
 		const placeholder = this.workspace.createLeafBySplit(anchor, direction, before);
 		const tabs = splitNode(placeholder.parent);
-		const records = this.store.children(id).filter((tab) => (tab.viewState || tab.filePath) && !tab.done);
+		const records = this.store.children(id).filter((tab) => tab.type === 'tab' && !tab.done);
 		const homeId = group.homePaneId;
 		const leaves: WorkspaceLeaf[] = [];
 		const closed: SpaceNode[] = [];
@@ -797,6 +856,7 @@ export class LeafSync {
 		for (const tab of closed) {
 			const leaf = this.workspace.createLeafInParent(placeholder.parent, 9999);
 			await this.openTabInLeaf(leaf, tab);
+			await this.rememberLeaf(tab, leaf);
 		}
 		if (leaves.length > 0 || closed.length > 0) placeholder.detach();
 		const paneId = this.paneIdOf(tabs);
@@ -881,7 +941,13 @@ export class LeafSync {
 		}
 	}
 
-	/** `terminus-view:<leafId>` and similar keys name the view. File paths do not. */
+	/** Point a stored tab at the leaf just opened for it, so reconcile does not
+	 * treat the new leaf as a stranger and rename the group. */
+	private async rememberLeaf(tab: SpaceNode, leaf: WorkspaceLeaf): Promise<void> {
+		const identity = this.getTabIdentity(leaf);
+		if (!identity.key || identity.key === tab.tabKey) return;
+		await this.store.bindOpenLeaf(tab.id, identity.key, identity.path);
+	}
 	private viewTypeFromKey(tabKey: string | undefined): string | undefined {
 		if (!tabKey) return undefined;
 		const type = tabKey.split(':')[0];
@@ -1171,46 +1237,118 @@ export class LeafSync {
 
 	/** Files tabs in a section pool. Open leaves stay in the pane they are already in. */
 	async sendToPool(tabs: SpaceNode[], sectionId: string): Promise<void> {
+		const section = this.store.find(sectionId);
+		if (!section || section.type !== 'section') return;
+		let moved = 0;
+		let alreadyPooled = 0;
 		await this.store.batch(async () => {
 			for (const tab of tabs) {
-				if (tab.type === 'tab') await this.store.parkInPool(tab.id, sectionId);
+				if (tab.type !== 'tab') continue;
+				if (await this.store.parkInPool(tab.id, sectionId)) {
+					moved += 1;
+					continue;
+				}
+				const current = this.store.find(tab.id);
+				if (current?.type === 'tab' && current.parentId === sectionId) alreadyPooled += 1;
 			}
+			if (moved > 0 || alreadyPooled > 0) await this.store.setCollapsed(sectionId, false);
 		});
+		if (moved === 0 && alreadyPooled === 0) return;
+		if (moved === 0) {
+			const noun = alreadyPooled === 1 ? 'tab is' : 'tabs are';
+			new Notice(`${alreadyPooled} ${noun} already in the ${section.title} pool. The pool is now open.`);
+			return;
+		}
+		const noun = moved === 1 ? 'tab' : 'tabs';
+		const verb = moved === 1 ? 'stays' : 'stay';
+		new Notice(`Moved ${moved} ${noun} to the ${section.title} pool. The ${noun} ${verb} open.`);
 	}
 
 	/** Sends tabs to a named group, which becomes their home. Does not reveal that pane.
 	 * A dormant group receives the record and the open leaf is closed, so the view stays put. */
 	async sendToGroup(tabs: SpaceNode[], groupId: string, index?: number): Promise<void> {
+		await this.sendTabMovesToGroup(
+			tabs.map((tab) => ({ tab, leaf: this.leafForTab(tab) })),
+			groupId,
+			index
+		);
+	}
+
+	/**
+	 * Moves the exact leaves supplied by a menu selection, or the exact leaf
+	 * resolved from each stored tab's owning pane. A file can be open in several
+	 * panes, so tabKey alone is never enough once an explicit selection exists.
+	 */
+	async sendTabMovesToGroup(
+		moves: TabMoveReference[],
+		groupId: string,
+		index?: number
+	): Promise<void> {
 		const target = this.store.find(groupId);
 		if (!target || target.type !== 'group') return;
+		const moving = this.uniqueMoves(moves).map((move) => ({
+			tab: move.tab,
+			leaf: move.leaf ?? this.leafForTab(move.tab),
+		}));
+		if (moving.length === 0) return;
+
 		const live = Boolean(target.homePaneId && this.findLeafInPane(target.homePaneId));
-		await this.store.batch(async () => {
-			let at = index ?? this.store.children(groupId).filter((child) => !tabs.some((tab) => tab.id === child.id)).length;
-			for (const tab of tabs) {
-				if (tab.type !== 'tab') continue;
-				const parent = tab.parentId ? this.store.find(tab.parentId) : undefined;
-				if (parent?.type === 'group' && parent.id === groupId) {
+		const suppressed: string[] = [];
+		const affectedGroups = new Set<string>([groupId]);
+		for (const move of moving) {
+			const parent = move.tab.parentId ? this.store.find(move.tab.parentId) : undefined;
+			if (parent?.type === 'group') affectedGroups.add(parent.id);
+			const liveOwner = move.leaf ? this.groupForLeaf(move.leaf) : undefined;
+			if (liveOwner) affectedGroups.add(liveOwner.id);
+		}
+		for (const affected of affectedGroups) {
+			if (this.openingGroups.has(affected)) continue;
+			this.openingGroups.add(affected);
+			suppressed.push(affected);
+		}
+
+		try {
+			await this.store.batch(async () => {
+				const movingIds = new Set(moving.map((move) => move.tab.id));
+				let at =
+					index ??
+					this.store
+						.children(groupId)
+						.filter((child) => !movingIds.has(child.id))
+						.length;
+				for (const move of moving) {
+					const current = this.store.find(move.tab.id);
+					const tab = current?.type === 'tab' ? current : move.tab;
+					const parent = tab.parentId ? this.store.find(tab.parentId) : undefined;
+					if (parent?.type === 'group' && parent.id === groupId) {
+						await this.store.moveInto(tab.id, groupId, at);
+						at += 1;
+						if (live && move.leaf) {
+							const updated = this.store.find(tab.id);
+							if (updated) await this.relocateLiveLeaf(updated, move.leaf);
+						}
+						continue;
+					}
+
+					await this.store.clearOrigin(tab.id);
+					if (!live) move.leaf?.detach();
 					await this.store.moveInto(tab.id, groupId, at);
 					at += 1;
-					if (live) {
-						const updated = this.store.find(tab.id);
-						if (updated && this.findOpenLeaf(updated.tabKey)) await this.relocateLiveLeaf(updated);
+					if (!live) continue;
+
+					const updated = this.store.find(tab.id);
+					if (!updated) continue;
+					if (move.leaf) {
+						if (getPaneId(move.leaf) === target.homePaneId) continue;
+						await this.relocateLiveLeaf(updated, move.leaf);
+					} else {
+						await this.reopenTab(updated);
 					}
-					continue;
 				}
-				await this.store.clearOrigin(tab.id);
-				if (!live) this.findOpenLeaf(tab.tabKey)?.detach();
-				await this.store.moveInto(tab.id, groupId, at);
-				at += 1;
-				if (!live) continue;
-				const updated = this.store.find(tab.id);
-				if (!updated) continue;
-				const open = this.findOpenLeaf(updated.tabKey);
-				if (open && getPaneId(open) === target.homePaneId) continue;
-				if (open) await this.relocateLiveLeaf(updated);
-				else await this.reopenTab(updated);
-			}
-		});
+			});
+		} finally {
+			for (const affected of suppressed) this.openingGroups.delete(affected);
+		}
 	}
 
 	/** Puts pooled tabs back in the groups they left. Does not move leaves. */
@@ -1244,7 +1382,18 @@ export class LeafSync {
 
 	/** The open leaf for this tab, if it is on screen. */
 	leafForTab(tab: SpaceNode): WorkspaceLeaf | undefined {
-		return tab.tabKey ? this.findOpenLeaf(tab.tabKey) : undefined;
+		if (!tab.tabKey || tab.type !== 'tab') return undefined;
+		const parent = tab.parentId ? this.store.find(tab.parentId) : undefined;
+		const homeGroup =
+			parent?.type === 'group'
+				? parent
+				: tab.originGroupId
+					? this.store.find(tab.originGroupId)
+					: undefined;
+		if (homeGroup?.type !== 'group') return undefined;
+		return this.leavesInPane(homeGroup.homePaneId).find(
+			(leaf) => this.getTabIdentity(leaf).key === tab.tabKey
+		);
 	}
 
 	/** The group that claims the pane this leaf is open in. */
@@ -1262,15 +1411,16 @@ export class LeafSync {
 		if (!anchor) return;
 
 		const group = await this.store.addGroup(this.store.nextDefaultTitle('group'), null);
+		const sourceLeaf = this.leafForTab(tab);
 		this.openingGroups.add(group.id);
 		try {
 			const first = this.workspace.createLeafBySplit(anchor, direction);
 			const paneId = getPaneId(first);
 			if (paneId) await this.store.setHomePane(group.id, paneId);
 			await this.store.moveInto(tab.id, group.id, 0);
-			if (this.findOpenLeaf(tab.tabKey)) {
+			if (sourceLeaf) {
 				const updated = this.store.find(tab.id);
-				if (updated) await this.relocateLiveLeaf(updated);
+				if (updated) await this.relocateLiveLeaf(updated, sourceLeaf);
 			} else {
 				await this.openTabInLeaf(first, tab);
 			}
@@ -1387,7 +1537,7 @@ export class LeafSync {
 	 * quietly no-ops instead of throwing if a future Obsidian version removes
 	 * or renames them.
 	 */
-	async relocateLiveLeaf(tab: SpaceNode): Promise<void> {
+	async relocateLiveLeaf(tab: SpaceNode, suppliedLeaf?: WorkspaceLeaf): Promise<void> {
 		if (tab.type !== 'tab' || !tab.parentId || !tab.tabKey) return;
 		const group = this.store.find(tab.parentId);
 		if (!group || group.type !== 'group' || !group.homePaneId) return;
@@ -1395,7 +1545,7 @@ export class LeafSync {
 		if (!homeLeaf) return;
 		const targetContainer = homeLeaf.parent;
 
-		const sourceLeaf = this.findOpenLeaf(tab.tabKey);
+		const sourceLeaf = suppliedLeaf ?? this.findOpenLeaf(tab.tabKey);
 		if (!sourceLeaf) return;
 
 		const index = this.countLiveSiblingsBefore(group.id, tab, tab.id);

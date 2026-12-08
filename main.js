@@ -539,12 +539,14 @@ var TabSpacesStore = class {
     await this.save();
     this.notify();
   }
-  /** Files a tab under a section pool. The first park remembers the group it left. */
+  /** Files a tab under a section pool. Returns false for an invalid or already-pooled target. */
   async parkInPool(tabId, sectionId) {
     const tab = this.find(tabId);
     const section = this.find(sectionId);
     if (!tab || tab.type !== "tab" || !section || section.type !== "section")
-      return;
+      return false;
+    if (tab.parentId === sectionId)
+      return false;
     if (!tab.originGroupId) {
       const parent = tab.parentId ? this.find(tab.parentId) : void 0;
       if ((parent == null ? void 0 : parent.type) === "group") {
@@ -554,6 +556,7 @@ var TabSpacesStore = class {
     }
     const index = this.children(sectionId).filter((child) => child.id !== tab.id).length;
     await this.moveInto(tab.id, sectionId, index);
+    return true;
   }
   /** Puts a pooled tab back in the group it left. The group has to still exist. */
   async restoreOrigin(tabId) {
@@ -581,6 +584,18 @@ var TabSpacesStore = class {
     tab.originOrder = void 0;
     await this.save();
     this.notify();
+  }
+  /** Keep a stored tab attached to the leaf that was just opened for it. */
+  async bindOpenLeaf(tabId, key, filePath) {
+    const tab = this.find(tabId);
+    if (!tab || tab.type !== "tab")
+      return;
+    if (tab.tabKey === key && tab.filePath === filePath)
+      return;
+    tab.tabKey = key;
+    if (filePath)
+      tab.filePath = filePath;
+    await this.save();
   }
   /** Reparents a tab into another group, preserving id and all tab fields. */
   async moveTabRecord(tabId, toGroupId) {
@@ -1094,6 +1109,25 @@ function plan(snapshot, nodes, ctx) {
 
 // src/pane-menus.ts
 var import_obsidian = require("obsidian");
+
+// src/pane-tab-selection.ts
+function selectedPaneTabMoves(selectedHeaders, leafByHeader, tabForLeaf) {
+  const seen = /* @__PURE__ */ new Set();
+  const moves = [];
+  for (const header of selectedHeaders) {
+    const leaf = leafByHeader.get(header);
+    if (leaf === void 0)
+      continue;
+    const tab = tabForLeaf(leaf);
+    if (!tab || seen.has(tab.id))
+      continue;
+    seen.add(tab.id);
+    moves.push({ tab, leaf });
+  }
+  return moves;
+}
+
+// src/pane-menus.ts
 var SELECTED_HEADER = "tab-multi-selected";
 function installPaneMenus(plugin) {
   const workspace = plugin.app.workspace;
@@ -1102,7 +1136,7 @@ function installPaneMenus(plugin) {
       const tab = plugin.leafSync.findTabForLeaf(leaf);
       if (!tab)
         return;
-      addSendItems(menu, plugin, [tab], { dockGroup: true, dockTab: true });
+      addSendItems(menu, plugin, [{ tab, leaf }], { dockGroup: true, dockTab: true });
     })
   );
   plugin.registerEvent(
@@ -1123,10 +1157,9 @@ function installPaneMenus(plugin) {
       const header = evt.target.closest(".workspace-tab-header." + SELECTED_HEADER);
       const shown = this;
       if (header && !shown.workingTabsItems) {
-        const records = leavesWithSelectedHeader(plugin).map((leaf) => plugin.leafSync.findTabForLeaf(leaf)).filter((tab) => Boolean(tab));
-        if (records.length > 0) {
-          shown.workingTabsItems = true;
-          addSendItems(this, plugin, records, { dockGroup: records.length === 1, dockTab: true });
+        const moves = selectedMovesInHeaderPane(plugin, header);
+        if (moves.length > 0) {
+          addSendItems(this, plugin, moves, { dockGroup: moves.length === 1, dockTab: true });
         }
       }
     }
@@ -1147,11 +1180,28 @@ function addDockEntries(menu, dock) {
     menu.addItem((item) => item.setTitle(title).setIcon(icon).onClick(() => dock(edge)));
   }
 }
-function addSendItems(menu, plugin, tabs, options) {
-  var _a, _b;
+function addSendItems(menu, plugin, moves, options) {
+  var _a, _b, _c;
+  const shown = menu;
+  if (shown.workingTabsItems)
+    return;
+  shown.workingTabsItems = true;
+  const tabs = moves.map((move) => move.tab);
   const many = tabs.length > 1;
-  addPoolSubmenu(menu, many ? `Send ${tabs.length} tabs to pool` : "Send to pool", plugin, tabs);
-  addGroupSubmenu(menu, many ? `Send ${tabs.length} tabs to group` : "Send to group", plugin, tabs);
+  addPoolSubmenu(
+    menu,
+    many ? `Send ${tabs.length} tabs to pool` : "Send to pool",
+    plugin,
+    tabs,
+    options.onActionComplete
+  );
+  addGroupSubmenu(
+    menu,
+    many ? `Send ${tabs.length} tabs to group` : "Send to group",
+    plugin,
+    moves,
+    options.onActionComplete
+  );
   const returnable = tabs.filter((tab) => {
     const home = tab.originGroupId ? plugin.store.find(tab.originGroupId) : void 0;
     return (home == null ? void 0 : home.type) === "group";
@@ -1161,17 +1211,27 @@ function addSendItems(menu, plugin, tabs, options) {
     const home = same ? plugin.store.find((_a = returnable[0].originGroupId) != null ? _a : "") : void 0;
     const title = returnable.length > 1 && !same ? "Return each to its own group" : `Return to ${(_b = home == null ? void 0 : home.title) != null ? _b : "origin"}`;
     menu.addItem(
-      (item) => item.setTitle(title).setIcon("undo").onClick(() => void plugin.leafSync.restoreTabs(returnable))
+      (item) => item.setTitle(title).setIcon("undo").onClick(async () => {
+        var _a2;
+        await plugin.leafSync.restoreTabs(returnable);
+        (_a2 = options.onActionComplete) == null ? void 0 : _a2.call(options);
+      })
     );
   }
   if (options.dockTab) {
     menu.addSeparator();
     const sub = addSubmenu(menu, many ? "Dock selected together" : "Dock this tab", "panel-left");
-    if (sub)
-      addDockEntries(sub, (edge) => void plugin.leafSync.dockTabs(tabs, edge));
+    if (sub) {
+      addDockEntries(sub, (edge) => {
+        void plugin.leafSync.dockTabMoves(moves, edge).then(() => {
+          var _a2;
+          return (_a2 = options.onActionComplete) == null ? void 0 : _a2.call(options);
+        });
+      });
+    }
   }
   if (options.dockGroup && tabs.length === 1) {
-    const leaf = plugin.leafSync.leafForTab(tabs[0]);
+    const leaf = (_c = moves[0].leaf) != null ? _c : plugin.leafSync.leafForTab(tabs[0]);
     const group = leaf ? plugin.leafSync.groupForLeaf(leaf) : void 0;
     if (group) {
       const sub = addSubmenu(menu, "Dock group", "layers");
@@ -1180,7 +1240,7 @@ function addSendItems(menu, plugin, tabs, options) {
     }
   }
 }
-function addPoolSubmenu(menu, title, plugin, tabs) {
+function addPoolSubmenu(menu, title, plugin, tabs, onActionComplete) {
   const sections = plugin.store.items.filter((node) => node.type === "section");
   if (sections.length === 0)
     return;
@@ -1189,11 +1249,15 @@ function addPoolSubmenu(menu, title, plugin, tabs) {
     return;
   for (const section of sections) {
     sub.addItem(
-      (item) => item.setTitle(section.title).onClick(() => void plugin.leafSync.sendToPool(tabs, section.id))
+      (item) => item.setTitle(section.title).onClick(async () => {
+        await plugin.leafSync.sendToPool(tabs, section.id);
+        onActionComplete == null ? void 0 : onActionComplete();
+      })
     );
   }
 }
-function addGroupSubmenu(menu, title, plugin, tabs) {
+function addGroupSubmenu(menu, title, plugin, moves, onActionComplete) {
+  const tabs = moves.map((move) => move.tab);
   const groups = plugin.store.items.filter(
     (node) => node.type === "group" && node.parentId !== COMPLETED_PARENT_ID
   );
@@ -1205,7 +1269,10 @@ function addGroupSubmenu(menu, title, plugin, tabs) {
   for (const group of groups) {
     const already = tabs.every((tab) => tab.parentId === group.id);
     sub.addItem(
-      (item) => item.setTitle(group.title).setDisabled(already).onClick(() => void plugin.leafSync.sendToGroup(tabs, group.id))
+      (item) => item.setTitle(group.title).setDisabled(already).onClick(async () => {
+        await plugin.leafSync.sendTabMovesToGroup(moves, group.id);
+        onActionComplete == null ? void 0 : onActionComplete();
+      })
     );
   }
 }
@@ -1219,14 +1286,23 @@ function addSubmenu(menu, title, icon) {
   });
   return created;
 }
-function leavesWithSelectedHeader(plugin) {
-  const leaves = [];
+function selectedMovesInHeaderPane(plugin, selectedHeader) {
+  const pane = selectedHeader.closest(".workspace-tabs");
+  if (!pane)
+    return [];
+  const leafByHeader = /* @__PURE__ */ new Map();
   plugin.app.workspace.iterateAllLeaves((leaf) => {
     const header = leaf.tabHeaderEl;
-    if (header == null ? void 0 : header.classList.contains(SELECTED_HEADER))
-      leaves.push(leaf);
+    if (header)
+      leafByHeader.set(header, leaf);
   });
-  return leaves;
+  return selectedPaneTabMoves(
+    Array.from(
+      pane.querySelectorAll(`.workspace-tab-header.${SELECTED_HEADER}`)
+    ),
+    leafByHeader,
+    (leaf) => plugin.leafSync.findTabForLeaf(leaf)
+  );
 }
 
 // src/tab-identity.ts
@@ -1288,6 +1364,8 @@ var LeafSync = class {
     /** Session-scoped merge undo stack (Phase B); max 5. */
     this.receipts = [];
     this.reconcileRunning = false;
+    /** While a dock or merge is moving several leaves, layout-change must not invent a new group for the half-moved pane. */
+    this.layoutHold = 0;
     this.reconcileQueuedMode = null;
     this.lastViewStateSync = 0;
     /** Groups currently mid-open (see openGroup) -- reconcile skips syncing
@@ -1418,6 +1496,10 @@ var LeafSync = class {
    * one more full pass after the current one finishes.
    */
   async reconcile(mode = "full") {
+    if (this.layoutHold > 0) {
+      this.reconcileQueuedMode = this.reconcileQueuedMode === "full" || mode === "full" ? "full" : "poll";
+      return;
+    }
     if (this.reconcileRunning) {
       this.reconcileQueuedMode = this.reconcileQueuedMode === "full" || mode === "full" ? "full" : "poll";
       return;
@@ -1433,6 +1515,20 @@ var LeafSync = class {
       if (queued) {
         this.reconcileQueuedMode = null;
         void this.reconcile(queued);
+      }
+    }
+  }
+  /** Run a multi-leaf move without letting layout-change split the group in half. */
+  async holdLayout(work) {
+    this.layoutHold += 1;
+    try {
+      await work();
+    } finally {
+      this.layoutHold -= 1;
+      if (this.layoutHold === 0 && this.reconcileQueuedMode && !this.reconcileRunning) {
+        const mode = this.reconcileQueuedMode;
+        this.reconcileQueuedMode = null;
+        await this.reconcile(mode);
       }
     }
   }
@@ -1757,6 +1853,7 @@ var LeafSync = class {
     for (const tab of closed) {
       const leaf = this.workspace.createLeafInParent(placeholder.parent, 9999);
       await this.openTabInLeaf(leaf, tab);
+      await this.rememberLeaf(tab, leaf);
     }
     if (leaves.length > 0 || closed.length > 0)
       placeholder.detach();
@@ -1852,59 +1949,84 @@ var LeafSync = class {
     });
     return id;
   }
+  uniqueMoves(moves) {
+    const seen = /* @__PURE__ */ new Set();
+    const unique = [];
+    for (const move of moves) {
+      if (move.tab.type !== "tab" || seen.has(move.tab.id))
+        continue;
+      seen.add(move.tab.id);
+      unique.push(move);
+    }
+    return unique;
+  }
   async dockTab(tab, edge) {
     await this.dockTabs([tab], edge);
   }
   /** Peels these tabs into one new pane on an edge. The rest of their group stays. */
   async dockTabs(tabs, edge) {
-    const moving = tabs.filter((tab) => tab.type === "tab");
+    await this.dockTabMoves(
+      tabs.map((tab) => ({ tab, leaf: this.leafForTab(tab) })),
+      edge
+    );
+  }
+  async dockTabMoves(moves, edge) {
+    var _a;
+    const moving = this.uniqueMoves(moves);
     if (moving.length === 0)
       return;
     const leaves = [];
     const closed = [];
-    for (const tab of moving) {
-      const open = tab.tabKey ? this.findOpenLeaf(tab.tabKey) : void 0;
+    for (const move of moving) {
+      const open = (_a = move.leaf) != null ? _a : this.leafForTab(move.tab);
       if (open)
         leaves.push(open);
       else
-        closed.push(tab);
+        closed.push(move.tab);
     }
     const pane = await this.dockLeaves(leaves, edge, closed);
     if (!pane)
       return;
     const paneId = this.paneIdOf(pane);
-    const title = moving.length === 1 ? moving[0].title || this.store.nextDefaultTitle("group") : this.store.nextDefaultTitle("group");
+    const title = moving.length === 1 ? moving[0].tab.title || this.store.nextDefaultTitle("group") : this.store.nextDefaultTitle("group");
     const group = await this.store.addGroup(title, null);
     if (paneId)
       await this.store.setHomePane(group.id, paneId);
-    for (const tab of moving) {
-      await this.store.clearOrigin(tab.id);
-      await this.store.moveTabRecord(tab.id, group.id);
-    }
+    await this.store.batch(async () => {
+      for (const move of moving) {
+        await this.store.clearOrigin(move.tab.id);
+        await this.store.moveTabRecord(move.tab.id, group.id);
+      }
+    });
   }
   async dockGroup(id, edge) {
     const group = this.store.find(id);
     if (!group || group.type !== "group")
       return;
-    const records = this.store.children(id).filter((tab) => (tab.viewState || tab.filePath) && !tab.done);
-    const homeId = group.homePaneId;
-    const leaves = [];
-    const closed = [];
-    for (const tab of records) {
-      const leaf = tab.tabKey ? this.findOpenLeaf(tab.tabKey) : void 0;
-      if (leaf && homeId && getPaneId(leaf) === homeId)
-        leaves.push(leaf);
-      else
-        closed.push(tab);
-    }
-    if (leaves.length === 0 && closed.length === 0)
+    const records = this.store.children(id).filter((tab) => tab.type === "tab" && !tab.done);
+    if (records.length === 0)
       return;
-    const tabs = await this.dockLeaves(leaves, edge, closed);
-    if (!tabs)
-      return;
-    const paneId = this.paneIdOf(tabs);
-    if (paneId)
-      await this.store.setHomePane(id, paneId);
+    await this.holdLayout(async () => {
+      const homeLeaves = this.leavesInPane(group.homePaneId);
+      const used = /* @__PURE__ */ new Set();
+      const leaves = [];
+      const closed = [];
+      for (const tab of records) {
+        const leaf = tab.tabKey ? homeLeaves.find((item) => !used.has(item) && this.getTabIdentity(item).key === tab.tabKey) : void 0;
+        if (leaf) {
+          used.add(leaf);
+          leaves.push(leaf);
+        } else {
+          closed.push(tab);
+        }
+      }
+      const tabs = await this.dockLeaves(leaves, edge, closed);
+      if (!tabs)
+        return;
+      const paneId = this.paneIdOf(tabs);
+      if (paneId)
+        await this.store.setHomePane(id, paneId);
+    });
   }
   /** Open this group in its own pane next to the leaf under the cursor. Does not merge into that leaf's group. */
   async placeGroupBeside(id, anchor, zone) {
@@ -1921,7 +2043,7 @@ var LeafSync = class {
     const before = zone === "left" || zone === "top";
     const placeholder = this.workspace.createLeafBySplit(anchor, direction, before);
     const tabs = splitNode(placeholder.parent);
-    const records = this.store.children(id).filter((tab) => (tab.viewState || tab.filePath) && !tab.done);
+    const records = this.store.children(id).filter((tab) => tab.type === "tab" && !tab.done);
     const homeId = group.homePaneId;
     const leaves = [];
     const closed = [];
@@ -1940,6 +2062,7 @@ var LeafSync = class {
     for (const tab of closed) {
       const leaf = this.workspace.createLeafInParent(placeholder.parent, 9999);
       await this.openTabInLeaf(leaf, tab);
+      await this.rememberLeaf(tab, leaf);
     }
     if (leaves.length > 0 || closed.length > 0)
       placeholder.detach();
@@ -2022,7 +2145,14 @@ var LeafSync = class {
       await openEmpty();
     }
   }
-  /** `terminus-view:<leafId>` and similar keys name the view. File paths do not. */
+  /** Point a stored tab at the leaf just opened for it, so reconcile does not
+   * treat the new leaf as a stranger and rename the group. */
+  async rememberLeaf(tab, leaf) {
+    const identity = this.getTabIdentity(leaf);
+    if (!identity.key || identity.key === tab.tabKey)
+      return;
+    await this.store.bindOpenLeaf(tab.id, identity.key, identity.path);
+  }
   viewTypeFromKey(tabKey) {
     if (!tabKey)
       return void 0;
@@ -2293,56 +2423,123 @@ var LeafSync = class {
   }
   /** Files tabs in a section pool. Open leaves stay in the pane they are already in. */
   async sendToPool(tabs, sectionId) {
+    const section = this.store.find(sectionId);
+    if (!section || section.type !== "section")
+      return;
+    let moved = 0;
+    let alreadyPooled = 0;
     await this.store.batch(async () => {
       for (const tab of tabs) {
-        if (tab.type === "tab")
-          await this.store.parkInPool(tab.id, sectionId);
+        if (tab.type !== "tab")
+          continue;
+        if (await this.store.parkInPool(tab.id, sectionId)) {
+          moved += 1;
+          continue;
+        }
+        const current = this.store.find(tab.id);
+        if ((current == null ? void 0 : current.type) === "tab" && current.parentId === sectionId)
+          alreadyPooled += 1;
       }
+      if (moved > 0 || alreadyPooled > 0)
+        await this.store.setCollapsed(sectionId, false);
     });
+    if (moved === 0 && alreadyPooled === 0)
+      return;
+    if (moved === 0) {
+      const noun2 = alreadyPooled === 1 ? "tab is" : "tabs are";
+      new import_obsidian2.Notice(`${alreadyPooled} ${noun2} already in the ${section.title} pool. The pool is now open.`);
+      return;
+    }
+    const noun = moved === 1 ? "tab" : "tabs";
+    const verb = moved === 1 ? "stays" : "stay";
+    new import_obsidian2.Notice(`Moved ${moved} ${noun} to the ${section.title} pool. The ${noun} ${verb} open.`);
   }
   /** Sends tabs to a named group, which becomes their home. Does not reveal that pane.
    * A dormant group receives the record and the open leaf is closed, so the view stays put. */
   async sendToGroup(tabs, groupId, index) {
+    await this.sendTabMovesToGroup(
+      tabs.map((tab) => ({ tab, leaf: this.leafForTab(tab) })),
+      groupId,
+      index
+    );
+  }
+  /**
+   * Moves the exact leaves supplied by a menu selection, or the exact leaf
+   * resolved from each stored tab's owning pane. A file can be open in several
+   * panes, so tabKey alone is never enough once an explicit selection exists.
+   */
+  async sendTabMovesToGroup(moves, groupId, index) {
     const target = this.store.find(groupId);
     if (!target || target.type !== "group")
       return;
-    const live = Boolean(target.homePaneId && this.findLeafInPane(target.homePaneId));
-    await this.store.batch(async () => {
+    const moving = this.uniqueMoves(moves).map((move) => {
       var _a;
-      let at = index != null ? index : this.store.children(groupId).filter((child) => !tabs.some((tab) => tab.id === child.id)).length;
-      for (const tab of tabs) {
-        if (tab.type !== "tab")
-          continue;
-        const parent = tab.parentId ? this.store.find(tab.parentId) : void 0;
-        if ((parent == null ? void 0 : parent.type) === "group" && parent.id === groupId) {
+      return {
+        tab: move.tab,
+        leaf: (_a = move.leaf) != null ? _a : this.leafForTab(move.tab)
+      };
+    });
+    if (moving.length === 0)
+      return;
+    const live = Boolean(target.homePaneId && this.findLeafInPane(target.homePaneId));
+    const suppressed = [];
+    const affectedGroups = /* @__PURE__ */ new Set([groupId]);
+    for (const move of moving) {
+      const parent = move.tab.parentId ? this.store.find(move.tab.parentId) : void 0;
+      if ((parent == null ? void 0 : parent.type) === "group")
+        affectedGroups.add(parent.id);
+      const liveOwner = move.leaf ? this.groupForLeaf(move.leaf) : void 0;
+      if (liveOwner)
+        affectedGroups.add(liveOwner.id);
+    }
+    for (const affected of affectedGroups) {
+      if (this.openingGroups.has(affected))
+        continue;
+      this.openingGroups.add(affected);
+      suppressed.push(affected);
+    }
+    try {
+      await this.store.batch(async () => {
+        var _a;
+        const movingIds = new Set(moving.map((move) => move.tab.id));
+        let at = index != null ? index : this.store.children(groupId).filter((child) => !movingIds.has(child.id)).length;
+        for (const move of moving) {
+          const current = this.store.find(move.tab.id);
+          const tab = (current == null ? void 0 : current.type) === "tab" ? current : move.tab;
+          const parent = tab.parentId ? this.store.find(tab.parentId) : void 0;
+          if ((parent == null ? void 0 : parent.type) === "group" && parent.id === groupId) {
+            await this.store.moveInto(tab.id, groupId, at);
+            at += 1;
+            if (live && move.leaf) {
+              const updated2 = this.store.find(tab.id);
+              if (updated2)
+                await this.relocateLiveLeaf(updated2, move.leaf);
+            }
+            continue;
+          }
+          await this.store.clearOrigin(tab.id);
+          if (!live)
+            (_a = move.leaf) == null ? void 0 : _a.detach();
           await this.store.moveInto(tab.id, groupId, at);
           at += 1;
-          if (live) {
-            const updated2 = this.store.find(tab.id);
-            if (updated2 && this.findOpenLeaf(updated2.tabKey))
-              await this.relocateLiveLeaf(updated2);
+          if (!live)
+            continue;
+          const updated = this.store.find(tab.id);
+          if (!updated)
+            continue;
+          if (move.leaf) {
+            if (getPaneId(move.leaf) === target.homePaneId)
+              continue;
+            await this.relocateLiveLeaf(updated, move.leaf);
+          } else {
+            await this.reopenTab(updated);
           }
-          continue;
         }
-        await this.store.clearOrigin(tab.id);
-        if (!live)
-          (_a = this.findOpenLeaf(tab.tabKey)) == null ? void 0 : _a.detach();
-        await this.store.moveInto(tab.id, groupId, at);
-        at += 1;
-        if (!live)
-          continue;
-        const updated = this.store.find(tab.id);
-        if (!updated)
-          continue;
-        const open = this.findOpenLeaf(updated.tabKey);
-        if (open && getPaneId(open) === target.homePaneId)
-          continue;
-        if (open)
-          await this.relocateLiveLeaf(updated);
-        else
-          await this.reopenTab(updated);
-      }
-    });
+      });
+    } finally {
+      for (const affected of suppressed)
+        this.openingGroups.delete(affected);
+    }
   }
   /** Puts pooled tabs back in the groups they left. Does not move leaves. */
   async restoreTabs(tabs) {
@@ -2376,7 +2573,15 @@ var LeafSync = class {
   }
   /** The open leaf for this tab, if it is on screen. */
   leafForTab(tab) {
-    return tab.tabKey ? this.findOpenLeaf(tab.tabKey) : void 0;
+    if (!tab.tabKey || tab.type !== "tab")
+      return void 0;
+    const parent = tab.parentId ? this.store.find(tab.parentId) : void 0;
+    const homeGroup = (parent == null ? void 0 : parent.type) === "group" ? parent : tab.originGroupId ? this.store.find(tab.originGroupId) : void 0;
+    if ((homeGroup == null ? void 0 : homeGroup.type) !== "group")
+      return void 0;
+    return this.leavesInPane(homeGroup.homePaneId).find(
+      (leaf) => this.getTabIdentity(leaf).key === tab.tabKey
+    );
   }
   /** The group that claims the pane this leaf is open in. */
   groupForLeaf(leaf) {
@@ -2391,6 +2596,7 @@ var LeafSync = class {
     if (!anchor)
       return;
     const group = await this.store.addGroup(this.store.nextDefaultTitle("group"), null);
+    const sourceLeaf = this.leafForTab(tab);
     this.openingGroups.add(group.id);
     try {
       const first = this.workspace.createLeafBySplit(anchor, direction);
@@ -2398,10 +2604,10 @@ var LeafSync = class {
       if (paneId)
         await this.store.setHomePane(group.id, paneId);
       await this.store.moveInto(tab.id, group.id, 0);
-      if (this.findOpenLeaf(tab.tabKey)) {
+      if (sourceLeaf) {
         const updated = this.store.find(tab.id);
         if (updated)
-          await this.relocateLiveLeaf(updated);
+          await this.relocateLiveLeaf(updated, sourceLeaf);
       } else {
         await this.openTabInLeaf(first, tab);
       }
@@ -2520,7 +2726,7 @@ var LeafSync = class {
    * quietly no-ops instead of throwing if a future Obsidian version removes
    * or renames them.
    */
-  async relocateLiveLeaf(tab) {
+  async relocateLiveLeaf(tab, suppliedLeaf) {
     var _a, _b, _c;
     if (tab.type !== "tab" || !tab.parentId || !tab.tabKey)
       return;
@@ -2531,7 +2737,7 @@ var LeafSync = class {
     if (!homeLeaf)
       return;
     const targetContainer = homeLeaf.parent;
-    const sourceLeaf = this.findOpenLeaf(tab.tabKey);
+    const sourceLeaf = suppliedLeaf != null ? suppliedLeaf : this.findOpenLeaf(tab.tabKey);
     if (!sourceLeaf)
       return;
     const index = this.countLiveSiblingsBefore(group.id, tab, tab.id);
@@ -2707,6 +2913,73 @@ var TabPreviewModal = class extends import_obsidian5.Modal {
   }
 };
 
+// src/tab-selection.ts
+function emptyTabSelection() {
+  return { ids: /* @__PURE__ */ new Set(), anchorId: null, parentId: null };
+}
+function anchorTabSelection(parentId, id) {
+  return { ids: /* @__PURE__ */ new Set(), anchorId: id, parentId };
+}
+function replaceTabSelection(parentId, id) {
+  return { ids: /* @__PURE__ */ new Set([id]), anchorId: id, parentId };
+}
+function toggleTabSelection(selection, parentId, id) {
+  var _a;
+  if (selection.parentId !== parentId || selection.ids.size === 0) {
+    return replaceTabSelection(parentId, id);
+  }
+  const ids = new Set(selection.ids);
+  if (ids.has(id))
+    ids.delete(id);
+  else
+    ids.add(id);
+  if (ids.size === 0)
+    return emptyTabSelection();
+  const anchorId = ids.has((_a = selection.anchorId) != null ? _a : "") ? selection.anchorId : [...ids][0];
+  return { ids, anchorId, parentId };
+}
+function rangeTabSelection(selection, visible, parentId, id) {
+  const siblings = visible.filter((entry) => entry.parentId === parentId);
+  const targetIndex = siblings.findIndex((entry) => entry.id === id);
+  if (selection.parentId !== parentId || !selection.anchorId || !siblings.some((entry) => entry.id === selection.anchorId) || targetIndex < 0) {
+    return replaceTabSelection(parentId, id);
+  }
+  const anchorIndex = siblings.findIndex((entry) => entry.id === selection.anchorId);
+  const from = Math.min(anchorIndex, targetIndex);
+  const to = Math.max(anchorIndex, targetIndex);
+  return {
+    ids: new Set(siblings.slice(from, to + 1).map((entry) => entry.id)),
+    anchorId: selection.anchorId,
+    parentId
+  };
+}
+function pruneTabSelection(selection, visible) {
+  var _a;
+  const visibleById = new Map(visible.map((entry) => [entry.id, entry]));
+  const anchorIsVisible = selection.anchorId && ((_a = visibleById.get(selection.anchorId)) == null ? void 0 : _a.parentId) === selection.parentId;
+  if (selection.ids.size === 0) {
+    return anchorIsVisible ? anchorTabSelection(selection.parentId, selection.anchorId) : emptyTabSelection();
+  }
+  const ids = new Set(
+    [...selection.ids].filter(
+      (id) => {
+        var _a2;
+        return visibleById.has(id) && ((_a2 = visibleById.get(id)) == null ? void 0 : _a2.parentId) === selection.parentId;
+      }
+    )
+  );
+  if (ids.size === 0) {
+    return anchorIsVisible ? anchorTabSelection(selection.parentId, selection.anchorId) : emptyTabSelection();
+  }
+  const anchorId = selection.anchorId && ids.has(selection.anchorId) ? selection.anchorId : [...ids][0];
+  return { ids, anchorId, parentId: selection.parentId };
+}
+function orderedSelectedTabIds(selection, visible) {
+  return visible.filter(
+    (entry) => entry.parentId === selection.parentId && selection.ids.has(entry.id)
+  ).map((entry) => entry.id);
+}
+
 // src/views/TabSpacesView.ts
 function colorMenuTitle(slot) {
   const frag = createFragment();
@@ -2729,6 +3002,9 @@ function isTextField(target) {
   const type = target.type;
   return type !== "checkbox" && type !== "radio" && type !== "button" && type !== "submit" && type !== "file" && type !== "hidden" && type !== "range";
 }
+function isTabRowControl(target) {
+  return target instanceof Element && Boolean(target.closest(".working-tabs-done-checkbox, .working-tabs-row-actions"));
+}
 var PLACEMENT_MENU = [
   { label: "Split right", behavior: { mode: "split", direction: "vertical" } },
   { label: "Split down", behavior: { mode: "split", direction: "horizontal" } },
@@ -2747,8 +3023,7 @@ var TabSpacesView = class extends import_obsidian6.ItemView {
     this.unsubscribe = null;
     this.visibleOrder = [];
     this.focusedId = null;
-    /** Ctrl-click selection. A later Send applies to every id in here. */
-    this.selectedTabIds = /* @__PURE__ */ new Set();
+    this.selection = emptyTabSelection();
     /** While set, store-driven re-renders are deferred so the inline rename input isn't destroyed mid-edit. */
     this.renamingId = null;
     this.completedCollapsed = true;
@@ -2774,6 +3049,7 @@ var TabSpacesView = class extends import_obsidian6.ItemView {
     });
     this.searchInputEl.addEventListener("input", () => {
       this.searchQuery = this.searchInputEl.value;
+      this.clearSelection();
       this.render();
     });
     this.searchInputEl.addEventListener("keydown", (evt) => {
@@ -2782,6 +3058,20 @@ var TabSpacesView = class extends import_obsidian6.ItemView {
       evt.stopPropagation();
       evt.preventDefault();
       this.clearSearch();
+    });
+    this.selectionBarEl = container.createDiv({ cls: "working-tabs-selection-bar is-hidden" });
+    this.selectionCountEl = this.selectionBarEl.createSpan({
+      cls: "working-tabs-selection-count",
+      attr: { "aria-live": "polite" }
+    });
+    const clearSelectionButton = this.selectionBarEl.createEl("button", {
+      cls: "working-tabs-selection-clear",
+      text: "Clear"
+    });
+    clearSelectionButton.addEventListener("click", () => this.clearSelection());
+    this.registerDomEvent(window, "keydown", (evt) => {
+      if (evt.key === "Escape" && this.selection.ids.size > 0)
+        this.clearSelection();
     });
     this.treeEl = container.createDiv({ cls: "working-tabs-tree" });
     this.registerRootDropZone(this.treeEl);
@@ -2811,6 +3101,7 @@ var TabSpacesView = class extends import_obsidian6.ItemView {
     this.highlightRow(node.id);
   }
   clearSearch() {
+    this.clearSelection();
     if (!this.searchQuery)
       return;
     this.searchInputEl.value = "";
@@ -2876,6 +3167,8 @@ var TabSpacesView = class extends import_obsidian6.ItemView {
       (v) => this.completedCollapsed = v,
       query
     );
+    this.selection = pruneTabSelection(this.selection, this.visibleTabEntries());
+    this.syncSelectionUi();
     if (this.focusedId)
       this.showWhetherOnScreen(this.focusedId);
     scroller.scrollTop = scrollTop;
@@ -2929,20 +3222,28 @@ var TabSpacesView = class extends import_obsidian6.ItemView {
     row.addEventListener("mousedown", (evt) => {
       if (evt.button !== 0 || isTextField(evt.target))
         return;
-      if ((evt.ctrlKey || evt.metaKey) && node.type === "tab") {
-        if (this.selectedTabIds.has(node.id)) {
-          this.selectedTabIds.delete(node.id);
-          row.removeClass("is-picked");
+      if (node.type === "tab" && isTabRowControl(evt.target))
+        return;
+      if (node.type === "tab" && (evt.ctrlKey || evt.metaKey || evt.shiftKey)) {
+        evt.preventDefault();
+        if (evt.shiftKey) {
+          this.selection = rangeTabSelection(
+            this.selection,
+            this.visibleTabEntries(),
+            node.parentId,
+            node.id
+          );
         } else {
-          this.selectedTabIds.add(node.id);
-          row.addClass("is-picked");
+          this.selection = toggleTabSelection(this.selection, node.parentId, node.id);
         }
+        this.syncSelectionUi();
         return;
       }
-      if (this.selectedTabIds.size > 0) {
-        this.selectedTabIds.clear();
-        this.treeEl.querySelectorAll(".is-picked").forEach((picked) => picked.removeClass("is-picked"));
-      }
+      if (node.type === "tab") {
+        this.selection = anchorTabSelection(node.parentId, node.id);
+        this.syncSelectionUi();
+      } else
+        this.clearSelection();
       this.highlightRow(node.id);
     });
     return row;
@@ -3018,16 +3319,43 @@ var TabSpacesView = class extends import_obsidian6.ItemView {
         return;
       evt.preventDefault();
       evt.stopPropagation();
-      const tabsToSend = this.selectedTabIds.has(dragged.id) && this.selectedTabIds.size > 1 ? this.selectedTabs() : [dragged];
+      const tabsToSend = this.selection.ids.has(dragged.id) && this.selection.ids.size > 1 ? this.selectedTabs() : [dragged];
       void this.plugin.leafSync.sendToPool(tabsToSend, section.id);
     });
   }
   isLive(node) {
     return this.plugin.leafSync.isLive(node.id);
   }
+  visibleTabEntries() {
+    const entries = [];
+    for (const id of this.visibleOrder) {
+      const node = this.store.find(id);
+      if ((node == null ? void 0 : node.type) === "tab")
+        entries.push({ id: node.id, parentId: node.parentId });
+    }
+    return entries;
+  }
+  clearSelection() {
+    this.selection = emptyTabSelection();
+    this.syncSelectionUi();
+  }
+  syncSelectionUi() {
+    var _a, _b;
+    const count = this.selection.ids.size;
+    (_a = this.selectionBarEl) == null ? void 0 : _a.toggleClass("is-hidden", count === 0);
+    if (this.selectionCountEl) {
+      this.selectionCountEl.setText(`${count} ${count === 1 ? "tab" : "tabs"} selected`);
+    }
+    (_b = this.treeEl) == null ? void 0 : _b.querySelectorAll(".working-tabs-tab-row[data-node-id]").forEach((row) => {
+      var _a2;
+      const selected = this.selection.ids.has((_a2 = row.dataset.nodeId) != null ? _a2 : "");
+      row.toggleClass("is-picked", selected);
+      row.setAttribute("aria-selected", selected ? "true" : "false");
+    });
+  }
   selectedTabs() {
     const tabs = [];
-    for (const id of this.selectedTabIds) {
+    for (const id of orderedSelectedTabIds(this.selection, this.visibleTabEntries())) {
       const node = this.store.find(id);
       if ((node == null ? void 0 : node.type) === "tab")
         tabs.push(node);
@@ -3111,12 +3439,7 @@ var TabSpacesView = class extends import_obsidian6.ItemView {
     btn.addEventListener("click", onClick);
   }
   renderTab(parentEl, node, depth) {
-    const row = this.renderRowShell(
-      parentEl,
-      node,
-      depth,
-      `working-tabs-tab-row${this.selectedTabIds.has(node.id) ? " is-picked" : ""}`
-    );
+    const row = this.renderRowShell(parentEl, node, depth, "working-tabs-tab-row");
     const checkbox = row.createEl("input", {
       cls: "working-tabs-done-checkbox",
       attr: { type: "checkbox" }
@@ -3139,7 +3462,7 @@ var TabSpacesView = class extends import_obsidian6.ItemView {
     });
     let pendingReveal = null;
     row.addEventListener("click", (evt) => {
-      if (evt.ctrlKey || evt.metaKey)
+      if (evt.ctrlKey || evt.metaKey || evt.shiftKey)
         return;
       if (evt.target instanceof Element && evt.target.closest(".working-tabs-done-checkbox, .working-tabs-row-actions"))
         return;
@@ -3157,6 +3480,8 @@ var TabSpacesView = class extends import_obsidian6.ItemView {
       }, 200);
     });
     row.addEventListener("dblclick", (evt) => {
+      if (evt.ctrlKey || evt.metaKey || evt.shiftKey)
+        return;
       if (evt.target instanceof Element && evt.target.closest(".working-tabs-done-checkbox, .working-tabs-row-actions"))
         return;
       evt.preventDefault();
@@ -3169,8 +3494,11 @@ var TabSpacesView = class extends import_obsidian6.ItemView {
     });
     row.addEventListener("contextmenu", (evt) => {
       evt.preventDefault();
-      const tabs = this.selectedTabIds.has(node.id) && this.selectedTabIds.size > 1 ? this.selectedTabs() : [node];
-      this.showTabMenu(tabs, evt);
+      const selected = this.selection.ids.has(node.id);
+      if (!selected && this.selection.ids.size > 0)
+        this.clearSelection();
+      const tabs = selected && this.selection.ids.size > 1 ? this.selectedTabs() : [node];
+      this.showTabMenu(tabs, evt, selected ? () => this.clearSelection() : void 0);
     });
   }
   /** A group is never created directly -- it's just whatever reconcile
@@ -3599,7 +3927,7 @@ var TabSpacesView = class extends import_obsidian6.ItemView {
     );
     menu.showAtMouseEvent(evt);
   }
-  showTabMenu(tabs, evt) {
+  showTabMenu(tabs, evt, onActionComplete) {
     const menu = new import_obsidian6.Menu();
     if (tabs.length === 1) {
       const node = tabs[0];
@@ -3615,7 +3943,12 @@ var TabSpacesView = class extends import_obsidian6.ItemView {
       );
       menu.addSeparator();
     }
-    addSendItems(menu, this.plugin, tabs, { dockGroup: true, dockTab: true });
+    addSendItems(
+      menu,
+      this.plugin,
+      tabs.map((tab) => ({ tab, leaf: this.plugin.leafSync.leafForTab(tab) })),
+      { dockGroup: true, dockTab: true, onActionComplete }
+    );
     if (tabs.length === 1) {
       menu.addSeparator();
       menu.addItem(
@@ -3694,6 +4027,9 @@ var TabSpacesView = class extends import_obsidian6.ItemView {
   computeDropPosition(row, target, dragged, evt) {
     if (dragged.type === "tab" && (target.type === "group" || target.type === "section")) {
       return this.canDropAt(dragged, target.id) ? "into" : null;
+    }
+    if (dragged.type === "group" && target.type === "group" && this.canMergeInto(dragged, target) && !this.plugin.leafSync.isRendered(dragged.id) && this.plugin.leafSync.isRendered(target.id)) {
+      return "into";
     }
     const rect = row.getBoundingClientRect();
     const fraction = (evt.clientY - rect.top) / rect.height;
